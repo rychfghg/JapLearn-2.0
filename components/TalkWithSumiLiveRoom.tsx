@@ -23,6 +23,7 @@ type State='connecting'|'thinking'|'start'|'speaking'|'ready'|'listening'|'savin
 
 const SUMI_REPLY_TIMEOUT_MS=25000;
 
+
 async function request(url:string,options:RequestInit={}){
  const controller=new AbortController();const timeout=setTimeout(()=>controller.abort(),45000);
  try{return await fetch(url,{...options,signal:controller.signal});}finally{clearTimeout(timeout);}
@@ -73,7 +74,7 @@ export default function TalkWithSumiLiveRoom(){
   if(line){addHistory('sumi',line);if(currentTurn.current)currentTurn.current.sumiText=line;else openingLine.current=line;}
   setCanReplay(!!liveRef.current?.hasReplay());
   setState(current=>quietState(current)?current:'ready');
-  setMessage('Your turn—tap the microphone and answer naturally.');
+  setMessage(line ? 'Your turn—tap the microphone and answer naturally.' : 'Sumi’s reply could not be played. Tap the microphone to continue.');
  };
 
  const unlock=async()=>{
@@ -99,7 +100,7 @@ export default function TalkWithSumiLiveRoom(){
       if(replaying.current){replaying.current=false;setState(current=>quietState(current)?current:'ready');setMessage('Your turn—tap the microphone and answer naturally.');}},
      onModelTurnDone:onSumiFinished,
      onInputTranscript:text=>{if(currentTurn.current)currentTurn.current.learnerText=(currentTurn.current.learnerText+text).slice(-400);},
-     onOutputTranscript:text=>{sumiLine.current=(sumiLine.current+text).slice(-600);},
+     onOutputTranscript:text=>{sumiLine.current=(sumiLine.current+text).slice(-1500);},
      onTurn:()=>undefined,onEvaluation:()=>undefined,
      onConversationEvaluation:value=>{if(currentTurn.current&&!currentTurn.current.evaluation)currentTurn.current.evaluation=value;},
      onError:text=>{if(!mounted.current||ending.current)return;clearSumiTimeout();setState('error');setMessage(text);},
@@ -217,14 +218,15 @@ export default function TalkWithSumiLiveRoom(){
   await Promise.allSettled(pending.current);
   // Only turns where speech was detected count; silent or failed turns are never scored.
   const valid=turnsRef.current.filter(turn=>turn.speech==='ok');
-  const scores=valid.map(turn=>turn.scores!).filter(Boolean);
+  // English requests are not Japanese pronunciation attempts, so they never count toward pronunciation averages.
+  const scores=valid.filter(turn=>turn.evaluation?.japaneseAttempted!==false).map(turn=>turn.scores!).filter(Boolean);
   const evaluations=valid.map(turn=>turn.evaluation).filter((item):item is ConversationEvaluation=>!!item);
   const avg=(key:keyof Scores)=>scores.length?Math.round(scores.reduce((sum,item)=>sum+Number(item[key]||0),0)/scores.length):0;
   const pronunciation=avg('pronunciation'),accuracy=avg('accuracy'),fluency=avg('fluency'),completeness=avg('completeness');
   const contextual=evaluations.length?Math.round(evaluations.reduce((sum,item)=>sum+Number(item.contextScore||0),0)/evaluations.length):0;
   const overall=Math.round(((pronunciation+accuracy+fluency+completeness)/4+contextual)/2);
-  const areas=[...new Set(evaluations.map(item=>item.improvementArea).filter(Boolean))].slice(0,8);
-  try{const response=await request(`${expoconfig.API_URL}/api/talk-with-sumi/complete`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sessionId:sessionId.current,email:user?.email,name:`${user?.fname??''} ${user?.lname??''}`.trim(),durationSeconds:Math.max(1,Math.round((Date.now()-startedAt.current)/1000)),conversationTurns:valid.length,score:overall,pronunciationScore:pronunciation,accuracyScore:accuracy,fluencyScore:fluency,completenessScore:completeness,contextualAccuracy:contextual,expressionsPracticed:valid.map(turn=>turn.learnerText).filter(Boolean).slice(-30),areasForImprovement:areas,turnAssessments:scores,contextEvaluations:evaluations.map(item=>({contextScore:Number(item.contextScore)||0,japaneseAttempted:!!item.japaneseAttempted})),unusableTurns:turnsRef.current.length-valid.length,feedbackSummary:evaluations.slice(-3).map(item=>item.assessment).filter(Boolean).join(' ')||'Keep building confidence through short, natural Japanese exchanges.'})});
+  const areas=[...new Set(evaluations.map(item=>item.improvementArea).filter(Boolean))].slice(-2);
+  try{const response=await request(`${expoconfig.API_URL}/api/talk-with-sumi/complete`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sessionId:sessionId.current,email:user?.email,name:`${user?.fname??''} ${user?.lname??''}`.trim(),durationSeconds:Math.max(1,Math.round((Date.now()-startedAt.current)/1000)),conversationTurns:valid.length,score:overall,pronunciationScore:pronunciation,accuracyScore:accuracy,fluencyScore:fluency,completenessScore:completeness,contextualAccuracy:contextual,expressionsPracticed:valid.map(turn=>turn.learnerText).filter(Boolean).slice(-30),areasForImprovement:areas,turnAssessments:scores,contextEvaluations:evaluations.map(item=>({contextScore:Number(item.contextScore)||0,japaneseAttempted:!!item.japaneseAttempted})),unusableTurns:turnsRef.current.length-valid.length,feedbackSummary:evaluations.map(item=>item.assessment).filter(Boolean).slice(-1)[0]||'Keep building confidence through short, natural Japanese exchanges.'})});
    if(!response.ok)throw new Error('Your feedback could not be saved.');
    setState('finished');setMessage('Your conversation and feedback are saved.');
   }catch(error){ending.current=false;setSaveError(error instanceof Error?error.message:'Your feedback could not be saved.');setState('error');}

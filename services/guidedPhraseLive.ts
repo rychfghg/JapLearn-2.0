@@ -57,6 +57,50 @@ export class GeminiGuidedPhraseLive {
   private nativeSources=new Set<any>();
   private nativeEndTimer:ReturnType<typeof setTimeout>|null=null;
   private modelTurnActive=false;
+  // Talk with Sumi streams replies immediately (no buffering delay) while a guard
+  // watches the live transcript. Spoken private evaluations, repeated sentences,
+  // and anything said again after the evaluation call are cut off on the spot.
+  private conversationOpen=false;
+  private conversationText='';
+  private conversationVisible='';
+  private conversationCut=false;
+  private conversationSpoke=false;
+  private conversationAfterTool=false;
+  private conversationSpokeBeforeTool=false;
+  private resetConversationReply(open:boolean){
+    this.conversationOpen=open;
+    this.conversationText='';
+    this.conversationVisible='';
+    this.conversationCut=false;
+    this.conversationSpoke=false;
+    this.conversationAfterTool=false;
+    this.conversationSpokeBeforeTool=false;
+    if(open){this.lastTurnAudio=[];this.lastTurnBytes=0;}
+  }
+  /** Output after the evaluation call is ignored once Sumi has already replied. */
+  private conversationMuted(){return this.conversationCut||(this.conversationAfterTool&&this.conversationSpokeBeforeTool);}
+  private acceptConversationText(text:string){
+    if(this.conversationMuted()||this.conversationText.length>4000)return;
+    this.conversationText+=text;
+    const unsafe=firstUnsafeIndex(this.conversationText);
+    if(unsafe<0){this.conversationVisible=this.conversationText;return;}
+    this.conversationVisible=this.conversationText.slice(0,unsafe).trim();
+    this.conversationCut=true;
+    this.interrupt();
+  }
+  private acceptConversationAudio(chunk:string){
+    if(this.conversationMuted())return;
+    this.conversationSpoke=true;
+    if(this.lastTurnBytes<6_000_000){this.lastTurnAudio.push(chunk);this.lastTurnBytes+=chunk.length;}
+    this.playPcm24(chunk);
+  }
+  private publishConversationReply(){
+    const reply=safeSumiReply(this.conversationVisible);
+    const cut=this.conversationCut;
+    this.resetConversationReply(false);
+    if(cut&&!reply)this.lastTurnAudio=[];
+    if(reply)this.callbacks.onOutputTranscript(reply);
+  }
   private practiceRequestPending=false;
   private awaitingPracticeTool=false;
   private playbackHeld=false;
@@ -97,7 +141,7 @@ export class GeminiGuidedPhraseLive {
       this.setupResolve=resolve;this.setupReject=reject;
       const socket=new WebSocket(url);this.socket=socket;
       this.setupTimer=setTimeout(()=>{this.setupReject=null;reject(new Error('Sumi is taking longer than expected to connect. Please try again.'));socket.close();},20000);
-      socket.onopen=()=>{const declarations=this.mode==='guided'?[{name:'prepare_practice_turn',description:'Required before every learner response. Supply the phrase and accurate beginner-readable romaji.',parameters:{type:'OBJECT',properties:{targetJapanese:{type:'STRING'},targetRomaji:{type:'STRING'},englishMeaning:{type:'STRING'},learnerInstruction:{type:'STRING'}},required:['targetJapanese','targetRomaji','englishMeaning','learnerInstruction']}},{name:'evaluate_learner_meaning',description:'Call after each learner answer.',parameters:{type:'OBJECT',properties:{contextScore:{type:'INTEGER'},appropriate:{type:'BOOLEAN'},explanation:{type:'STRING'},betterResponse:{type:'STRING'}},required:['contextScore','appropriate','explanation','betterResponse']}}]:[{name:'evaluate_conversation_turn',description:'Privately evaluate each learner response for end-of-session conversation feedback.',parameters:{type:'OBJECT',properties:{contextScore:{type:'INTEGER'},japaneseAttempted:{type:'BOOLEAN'},assessment:{type:'STRING'},improvementArea:{type:'STRING'}},required:['contextScore','japaneseAttempted','assessment','improvementArea']}}];socket.send(JSON.stringify({setup:{model:`models/${access.model}`,generationConfig:{responseModalities:['AUDIO'],speechConfig:{voiceConfig:{prebuiltVoiceConfig:{voiceName:access.voice}}}},systemInstruction:{parts:[{text:access.systemInstruction}]},inputAudioTranscription:{},outputAudioTranscription:{},realtimeInputConfig:{automaticActivityDetection:{disabled:true}},contextWindowCompression:{slidingWindow:{}},sessionResumption:{},tools:[{functionDeclarations:declarations}]}}));};
+      socket.onopen=()=>{const declarations=this.mode==='guided'?[{name:'prepare_practice_turn',description:'Required before every learner response. Supply the phrase and accurate beginner-readable romaji.',parameters:{type:'OBJECT',properties:{targetJapanese:{type:'STRING'},targetRomaji:{type:'STRING'},englishMeaning:{type:'STRING'},learnerInstruction:{type:'STRING'}},required:['targetJapanese','targetRomaji','englishMeaning','learnerInstruction']}},{name:'evaluate_learner_meaning',description:'Call after each learner answer.',parameters:{type:'OBJECT',properties:{contextScore:{type:'INTEGER'},appropriate:{type:'BOOLEAN'},explanation:{type:'STRING'},betterResponse:{type:'STRING'}},required:['contextScore','appropriate','explanation','betterResponse']}}]:[{name:'evaluate_conversation_turn',description:'Silently record an evaluation of the learner response just given. Never speak this call or its contents.',parameters:{type:'OBJECT',properties:{contextScore:{type:'INTEGER',description:'0-100: how well the reply fits the conversation.'},japaneseAttempted:{type:'BOOLEAN',description:'True only if the learner answered in Japanese.'},assessment:{type:'STRING',description:'One short, encouraging sentence written to the learner in second person English. Never describe rules or give instructions to the tutor.'},improvementArea:{type:'STRING',description:'One short, actionable tip written to the learner in second person English. Never an instruction to the tutor.'}},required:['contextScore','japaneseAttempted','assessment','improvementArea']}}];socket.send(JSON.stringify({setup:{model:`models/${access.model}`,generationConfig:{responseModalities:['AUDIO'],speechConfig:{voiceConfig:{prebuiltVoiceConfig:{voiceName:access.voice}}}},systemInstruction:{parts:[{text:access.systemInstruction}]},inputAudioTranscription:{},outputAudioTranscription:{},realtimeInputConfig:{automaticActivityDetection:{disabled:true}},contextWindowCompression:{slidingWindow:{}},sessionResumption:{},tools:[{functionDeclarations:declarations}]}}));};
       socket.onerror=()=>{if(this.setupTimer)clearTimeout(this.setupTimer);this.setupTimer=null;this.setupReject=null;reject(new Error('Sumi could not connect. Check your internet connection and try again.'));};
       socket.onmessage=(event)=>{this.receiveChain=this.receiveChain.then(()=>this.handleSocketData(event.data)).catch(error=>this.callbacks.onError(error instanceof Error?error.message:'The conversation response could not be read.'));};
       socket.onclose=(event)=>{if(this.setupTimer)clearTimeout(this.setupTimer);this.setupTimer=null;this.callbacks.onSpeaking(false);if(this.setupReject){this.setupReject(new Error('Sumi could not accept the conversation setup. Please try again.'));this.setupReject=null;}else if(!this.intentionallyClosed)this.callbacks.onError(event.reason||'The speaking room disconnected. Please reconnect.');};
@@ -112,7 +156,7 @@ export class GeminiGuidedPhraseLive {
   nudgePracticeTool(){this.awaitingPracticeTool=true;this.turnDonePending=false;this.sendTextTurn('You have not called prepare_practice_turn yet. Call it now exactly once for one new practice phrase, then say that phrase aloud once and wait silently.');}
   sendPcm16(samples:Float32Array){const pcm=new Int16Array(samples.length);for(let i=0;i<samples.length;i++){const n=Math.max(-1,Math.min(1,samples[i]));pcm[i]=n<0?n*0x8000:n*0x7fff;}this.send({realtimeInput:{audio:{data:bytesToBase64(new Uint8Array(pcm.buffer)),mimeType:'audio/pcm;rate=16000'}}});}
   beginUserAudio(){this.modelTurnActive=false;this.send({realtimeInput:{activityStart:{}}});}
-  endUserAudio(){this.modelTurnActive=true;this.turnDonePending=false;if(this.mode==='conversation')this.awaitingConversationEvaluation=true;this.send({realtimeInput:{activityEnd:{}}});}
+  endUserAudio(){this.modelTurnActive=true;this.turnDonePending=false;if(this.mode==='conversation'){this.awaitingConversationEvaluation=true;this.resetConversationReply(true);}this.send({realtimeInput:{activityEnd:{}}});}
   /** Plays Sumi's most recent turn again (Talk with Sumi). Returns false when nothing can be replayed right now. */
   replayLastTurn(){if(this.modelTurnActive||!this.lastTurnAudio.length||!this.playbackIdle())return false;for(const encoded of this.lastTurnAudio)this.playPcm24(encoded,false);return true;}
   hasReplay(){return this.lastTurnAudio.length>0;}
@@ -122,7 +166,7 @@ export class GeminiGuidedPhraseLive {
   close(){this.intentionallyClosed=true;this.interrupt();void this.browserNativeContext?.close?.();this.browserNativeContext=null;this.socket?.close();this.socket=null;void this.audioContext?.close().catch(()=>undefined);this.audioContext=null;}
 
   private send(value:unknown){if(this.socket?.readyState===WebSocket.OPEN)this.socket.send(JSON.stringify(value));}
-  private sendTextTurn(text:string){this.modelTurnActive=true;this.send({clientContent:{turns:[{role:'user',parts:[{text}]}],turnComplete:true}});}
+  private sendTextTurn(text:string){this.modelTurnActive=true;if(this.mode==='conversation')this.resetConversationReply(true);this.send({clientContent:{turns:[{role:'user',parts:[{text}]}],turnComplete:true}});}
   private playbackIdle(){return this.activePlaybackCount===0&&this.pendingAudio.length===0&&this.heldAudio.length===0&&!this.playbackHeld&&this.browserSources.size===0&&this.browserPendingPcm.length===0;}
   private tryFinishTurn(){if(!this.turnDonePending||this.modelTurnActive||!this.playbackIdle())return;this.turnDonePending=false;this.callbacks.onModelTurnDone?.();}
   private drainPracticeRequest(){this.tryFinishTurn();if(!this.practiceRequestPending||this.modelTurnActive||this.activePlaybackCount>0||this.browserSources.size>0||this.browserPendingPcm.length>0)return;this.practiceRequestPending=false;this.requestPracticeTurn();}
@@ -143,10 +187,24 @@ export class GeminiGuidedPhraseLive {
       const content=message.serverContent;
       if(content?.interrupted){this.interrupt();}
       if(content?.inputTranscription?.text)this.callbacks.onInputTranscript(content.inputTranscription.text);
-      if(content?.outputTranscription?.text)this.callbacks.onOutputTranscript(content.outputTranscription.text);
-      for(const part of content?.modelTurn?.parts??[]){if(part.inlineData?.data){if(!this.collectingTurnAudio){this.collectingTurnAudio=true;this.lastTurnAudio=[];this.lastTurnBytes=0;}if(this.lastTurnBytes<6_000_000){this.lastTurnAudio.push(part.inlineData.data);this.lastTurnBytes+=part.inlineData.data.length;}this.playPcm24(part.inlineData.data);}}
+      const output=content?.outputTranscription?.text;
+      if(this.mode==='conversation'){
+        if(this.conversationOpen&&output)this.acceptConversationText(output);
+        for(const part of content?.modelTurn?.parts??[]){
+          const chunk=part.inlineData?.data;
+          if(this.conversationOpen&&chunk)this.acceptConversationAudio(chunk);
+        }
+      }else{
+        if(output)this.callbacks.onOutputTranscript(output);
+        for(const part of content?.modelTurn?.parts??[]){if(part.inlineData?.data){if(!this.collectingTurnAudio){this.collectingTurnAudio=true;this.lastTurnAudio=[];this.lastTurnBytes=0;}if(this.lastTurnBytes<6_000_000){this.lastTurnAudio.push(part.inlineData.data);this.lastTurnBytes+=part.inlineData.data.length;}this.playPcm24(part.inlineData.data);}}
+      }
       const functionCalls=message.toolCall?.functionCalls??[];
+      if(this.mode==='conversation'&&!this.conversationOpen){
+        if(message.goAway)this.callbacks.onComplete();
+        return;
+      }
       if(functionCalls.length)this.modelTurnActive=true;
+      if(this.mode==='conversation'&&functionCalls.length&&!this.conversationAfterTool){this.conversationAfterTool=true;this.conversationSpokeBeforeTool=this.conversationSpoke;}
       for(const call of functionCalls){
         if(call.name==='prepare_practice_turn'){
           const args=call.args as Partial<GuidedPhraseTurn>;
@@ -170,14 +228,18 @@ export class GeminiGuidedPhraseLive {
           this.awaitingEvaluation=false;this.callbacks.onEvaluation(call.args as MeaningEvaluation);
         }
         if(call.name==='evaluate_conversation_turn'){if(this.awaitingConversationEvaluation){this.awaitingConversationEvaluation=false;this.callbacks.onConversationEvaluation?.(call.args as ConversationEvaluation);}}
-        const toolResult=call.name==='evaluate_learner_meaning'?'Recorded. Now speak directly to the learner: first give warm Japanese praise when understandable, or a gentle Japanese correction when adjustment is needed; then give one short actionable suggestion in English when useful. Do not introduce, say, or prepare the next phrase; the application will ask when it is time.':call.name==='evaluate_conversation_turn'?'Recorded privately. Continue the natural spoken conversation now. React briefly to what the learner communicated and ask one related beginner-friendly question in Japanese.':'Recorded. Now say the situation line and the complete Japanese phrase aloud once, slowly and clearly, invite the learner to try it, then stop and wait silently. Do not evaluate, continue, or introduce another phrase.';
+        const toolResult=call.name==='evaluate_learner_meaning'?'Recorded. If you have already given your spoken feedback in this turn, stay silent and do not repeat it. Otherwise speak directly to the learner: first give warm Japanese praise when understandable, or a gentle Japanese correction when adjustment is needed; then give one short actionable suggestion in English when useful. Do not introduce, say, or prepare the next phrase; the application will ask when it is time.':call.name==='evaluate_conversation_turn'?'Recorded privately. If you have already replied aloud to this learner response, stay completely silent and do not repeat any part of it. Only if you have not replied yet, react briefly and ask one related beginner-friendly question in Japanese.':'Recorded. Now say the situation line and the complete Japanese phrase aloud once, slowly and clearly, invite the learner to try it, then stop and wait silently. Do not evaluate, continue, or introduce another phrase.';
         this.send({toolResponse:{functionResponses:[{id:call.id,name:call.name,response:{result:toolResult}}]}});
       }
       // A tool call is an intermediate model step. Gemini can include
       // turnComplete in the same server message, but its spoken follow-up is
       // still coming after our tool response. Ending the turn here unlocks the
       // microphone too early and can strand Guided Phrase between phases.
-      if(content?.turnComplete&&functionCalls.length===0){this.modelTurnActive=false;this.turnDonePending=true;this.collectingTurnAudio=false;if(isBrowser)this.finishBrowserTurn();else if(this.activePlaybackCount===0&&this.pendingAudio.length===0){this.callbacks.onSpeaking(false);this.drainPracticeRequest();}}
+      if(content?.turnComplete&&functionCalls.length===0){
+        if(this.mode==='conversation'&&!this.conversationOpen)return;
+        if(this.mode==='conversation')this.publishConversationReply();
+        this.modelTurnActive=false;this.turnDonePending=true;this.collectingTurnAudio=false;if(isBrowser)this.finishBrowserTurn();else if(this.activePlaybackCount===0&&this.pendingAudio.length===0){this.callbacks.onSpeaking(false);this.drainPracticeRequest();}
+      }
       if(message.goAway)this.callbacks.onComplete();
     }catch(error){this.callbacks.onError(error instanceof Error?error.message:'The conversation could not continue. Please try again.');}
   }
@@ -206,3 +268,4 @@ export class GeminiGuidedPhraseLive {
   }
   private scheduleBrowserPcm(pcm:Uint8Array){const context=this.browserNativeContext;if(!context||context.state!=='running'||!pcm.byteLength){this.browserPendingPcm.push(pcm);return;}const frames=Math.floor(pcm.byteLength/2);if(!frames)return;const buffer=context.createBuffer(1,frames,24000);const channel=buffer.getChannelData(0);const view=new DataView(pcm.buffer,pcm.byteOffset,pcm.byteLength);for(let i=0;i<frames;i++)channel[i]=view.getInt16(i*2,true)/32768;const source=context.createBufferSource();source.buffer=buffer;source.connect(context.destination);const start=Math.max(context.currentTime+0.04,this.browserNextPlaybackAt);this.browserNextPlaybackAt=start+buffer.duration;this.browserSources.add(source);source.onended=()=>{this.browserSources.delete(source);if(this.browserSources.size===0&&!this.modelTurnActive){if(this.browserEndTimer)clearTimeout(this.browserEndTimer);this.browserEndTimer=null;this.callbacks.onSpeaking(false);this.drainPracticeRequest();}};source.start(start);this.callbacks.onSpeaking(true);}
 }
+import { firstUnsafeIndex, safeSumiReply } from './sumiReplyGuard';
