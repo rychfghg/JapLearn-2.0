@@ -211,7 +211,12 @@ export default function QuackSituateFormal() {
   const selectedChoice = selectedIndex === null ? null : question.choices[selectedIndex];
   const answeredCorrectly = selectedChoice?.correct === true;
 
+  // Each playback gets a token; a clip that finishes loading after a newer
+  // playback (or a stop) started is unloaded instead of playing on top of it.
+  const playToken = useRef(0);
+
   const stopSound = async () => {
+    playToken.current += 1;
     if (fallbackTimer.current) {
       clearTimeout(fallbackTimer.current);
       fallbackTimer.current = null;
@@ -230,6 +235,8 @@ export default function QuackSituateFormal() {
 
   const playNpc = async () => {
     await stopSound();
+    const token = playToken.current;
+    const stale = () => token !== playToken.current;
     setPhase('speaking');
     setNpcFrame(0);
 
@@ -252,18 +259,18 @@ export default function QuackSituateFormal() {
     fallbackTimer.current = setTimeout(revealChoices, 4200);
 
     try {
-      const authored=POLITENESS_SCENARIOS.find(item=>item.npcLine===question.npcLine);
+      // Standard lines always use the packaged recording, even when a server
+      // question supplies an audio URL. Never depend on network for these.
+      const authored=POLITENESS_SCENARIOS.find(item=>item.npcLine.normalize('NFKC').trim()===question.npcLine.normalize('NFKC').trim());
       const bundled = authored ? npcVoices[authored.id - 1] : undefined;
-      const standardClip = authored && question.audioUrl?.endsWith(
-        `/politeness/npc-${String(authored.id).padStart(2, '0')}.mp3`,
-      );
       const play = (source: number | { uri: string }) => loadBundledSound(
         source,
         {
-          shouldPlay: true,
+          shouldPlay: false,
           volume: 1,
         },
         (status) => {
+          if (stale()) return;
           if (status.isLoaded && status.didJustFinish) {
             finishSpeaking();
           }
@@ -279,17 +286,28 @@ export default function QuackSituateFormal() {
           return play({ uri: question.audioUrl });
         }
       };
-      const loaded = bundled !== undefined && (!question.audioUrl || standardClip)
-        ? await play(bundled).catch(playRemote)
-        : await playRemote().catch(error => {
-            if (bundled === undefined) throw error;
-            return play(bundled);
-          });
+      const loaded = bundled !== undefined
+        ? await play(bundled)
+        : await playRemote();
+      if (stale()) {
+        await stopAndUnloadSound(loaded.sound);
+        return;
+      }
       sound.current = loaded.sound;
+      // Start explicitly after loading (same pattern as Response Rush voices).
+      await loaded.sound.playAsync();
     } catch {
-      finishSpeaking();
+      if (!stale()) finishSpeaking();
     }
   };
+
+  // The bundled list is replaced by the server list right after mount. Both use
+  // the same clip, so key the effect on the clip, not the URL text, to avoid
+  // restarting (and overlapping) the first line.
+  const authoredId = POLITENESS_SCENARIOS.find(item => item.npcLine === question.npcLine)?.id;
+  const clipKey = authoredId !== undefined && (!question.audioUrl || question.audioUrl.endsWith(`/politeness/npc-${String(authoredId).padStart(2, '0')}.mp3`))
+    ? `bundled:${authoredId}`
+    : `remote:${question.audioUrl ?? ''}`;
 
   useEffect(() => {
     void playNpc();
@@ -297,7 +315,7 @@ export default function QuackSituateFormal() {
     return () => {
       void stopSound();
     };
-  }, [index,question.npcLine,question.audioUrl]);
+  }, [index,question.npcLine,clipKey]);
 
   useFocusEffect(
     useCallback(() => () => {
