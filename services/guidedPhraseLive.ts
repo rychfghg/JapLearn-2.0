@@ -101,6 +101,13 @@ export class GeminiGuidedPhraseLive {
     if(cut&&!reply)this.lastTurnAudio=[];
     if(reply)this.callbacks.onOutputTranscript(reply);
   }
+  // Guided Phrase: Gemini often speaks, calls a tool, then speaks the same thing again
+  // after the tool response. Audio after that point is dropped for the rest of the turn.
+  private guidedText='';
+  private guidedSpoke=false;
+  private guidedMuted=false;
+  private resetGuidedReply(){this.guidedText='';this.guidedSpoke=false;this.guidedMuted=false;}
+  private muteGuided(){if(this.guidedMuted)return;this.guidedMuted=true;this.interrupt();}
   private practiceRequestPending=false;
   private awaitingPracticeTool=false;
   private playbackHeld=false;
@@ -166,7 +173,7 @@ export class GeminiGuidedPhraseLive {
   close(){this.intentionallyClosed=true;this.interrupt();void this.browserNativeContext?.close?.();this.browserNativeContext=null;this.socket?.close();this.socket=null;void this.audioContext?.close().catch(()=>undefined);this.audioContext=null;}
 
   private send(value:unknown){if(this.socket?.readyState===WebSocket.OPEN)this.socket.send(JSON.stringify(value));}
-  private sendTextTurn(text:string){this.modelTurnActive=true;if(this.mode==='conversation')this.resetConversationReply(true);this.send({clientContent:{turns:[{role:'user',parts:[{text}]}],turnComplete:true}});}
+  private sendTextTurn(text:string){this.modelTurnActive=true;if(this.mode==='conversation')this.resetConversationReply(true);else this.resetGuidedReply();this.send({clientContent:{turns:[{role:'user',parts:[{text}]}],turnComplete:true}});}
   private playbackIdle(){return this.activePlaybackCount===0&&this.pendingAudio.length===0&&this.heldAudio.length===0&&!this.playbackHeld&&this.browserSources.size===0&&this.browserPendingPcm.length===0;}
   private tryFinishTurn(){if(!this.turnDonePending||this.modelTurnActive||!this.playbackIdle())return;this.turnDonePending=false;this.callbacks.onModelTurnDone?.();}
   private drainPracticeRequest(){this.tryFinishTurn();if(!this.practiceRequestPending||this.modelTurnActive||this.activePlaybackCount>0||this.browserSources.size>0||this.browserPendingPcm.length>0)return;this.practiceRequestPending=false;this.requestPracticeTurn();}
@@ -195,8 +202,11 @@ export class GeminiGuidedPhraseLive {
           if(this.conversationOpen&&chunk)this.acceptConversationAudio(chunk);
         }
       }else{
-        if(output)this.callbacks.onOutputTranscript(output);
-        for(const part of content?.modelTurn?.parts??[]){if(part.inlineData?.data){if(!this.collectingTurnAudio){this.collectingTurnAudio=true;this.lastTurnAudio=[];this.lastTurnBytes=0;}if(this.lastTurnBytes<6_000_000){this.lastTurnAudio.push(part.inlineData.data);this.lastTurnBytes+=part.inlineData.data.length;}this.playPcm24(part.inlineData.data);}}
+        if(output&&!this.guidedMuted){
+          this.callbacks.onOutputTranscript(output);
+          if(this.guidedText.length<4000){this.guidedText+=output;if(firstUnsafeIndex(this.guidedText)>=0)this.muteGuided();}
+        }
+        for(const part of content?.modelTurn?.parts??[]){if(part.inlineData?.data){if(this.guidedMuted)continue;this.guidedSpoke=true;if(!this.collectingTurnAudio){this.collectingTurnAudio=true;this.lastTurnAudio=[];this.lastTurnBytes=0;}if(this.lastTurnBytes<6_000_000){this.lastTurnAudio.push(part.inlineData.data);this.lastTurnBytes+=part.inlineData.data.length;}this.playPcm24(part.inlineData.data);}}
       }
       const functionCalls=message.toolCall?.functionCalls??[];
       if(this.mode==='conversation'&&!this.conversationOpen){
@@ -204,7 +214,8 @@ export class GeminiGuidedPhraseLive {
         return;
       }
       if(functionCalls.length)this.modelTurnActive=true;
-      if(this.mode==='conversation'&&functionCalls.length&&!this.conversationAfterTool){this.conversationAfterTool=true;this.conversationSpokeBeforeTool=this.conversationSpoke;}
+      if(this.mode==='conversation'&&functionCalls.length){this.conversationAfterTool=true;if(this.conversationSpoke)this.conversationSpokeBeforeTool=true;}
+      let muteGuidedAfterTools=false;
       for(const call of functionCalls){
         if(call.name==='prepare_practice_turn'){
           const args=call.args as Partial<GuidedPhraseTurn>;
@@ -221,16 +232,17 @@ export class GeminiGuidedPhraseLive {
             this.send({toolResponse:{functionResponses:[{id:call.id,name:call.name,response:{result:'Duplicate phrase rejected. Prepare a different useful phrase for this turn.'}}]}});
             continue;
           }
-          if(args.targetJapanese&&args.englishMeaning&&args.learnerInstruction){this.awaitingPracticeTool=false;this.preparedTargets.add(key);this.callbacks.onTurn({targetJapanese:args.targetJapanese,targetRomaji:args.targetRomaji||'',englishMeaning:args.englishMeaning,learnerInstruction:args.learnerInstruction});}
+          if(args.targetJapanese&&args.englishMeaning&&args.learnerInstruction){if(spokenAlready(this.guidedText,args.targetJapanese))muteGuidedAfterTools=true;this.awaitingPracticeTool=false;this.preparedTargets.add(key);this.callbacks.onTurn({targetJapanese:args.targetJapanese,targetRomaji:args.targetRomaji||'',englishMeaning:args.englishMeaning,learnerInstruction:args.learnerInstruction});}
         }
         if(call.name==='evaluate_learner_meaning'){
           if(!this.awaitingEvaluation){this.send({toolResponse:{functionResponses:[{id:call.id,name:call.name,response:{result:'Not accepted. No learner answer is waiting. Stay silent and wait for the application.'}}]}});continue;}
-          this.awaitingEvaluation=false;this.callbacks.onEvaluation(call.args as MeaningEvaluation);
+          this.awaitingEvaluation=false;if(this.guidedSpoke)muteGuidedAfterTools=true;this.callbacks.onEvaluation(call.args as MeaningEvaluation);
         }
         if(call.name==='evaluate_conversation_turn'){if(this.awaitingConversationEvaluation){this.awaitingConversationEvaluation=false;this.callbacks.onConversationEvaluation?.(call.args as ConversationEvaluation);}}
-        const toolResult=call.name==='evaluate_learner_meaning'?'Recorded. If you have already given your spoken feedback in this turn, stay silent and do not repeat it. Otherwise speak directly to the learner: first give warm Japanese praise when understandable, or a gentle Japanese correction when adjustment is needed; then give one short actionable suggestion in English when useful. Do not introduce, say, or prepare the next phrase; the application will ask when it is time.':call.name==='evaluate_conversation_turn'?'Recorded privately. If you have already replied aloud to this learner response, stay completely silent and do not repeat any part of it. Only if you have not replied yet, react briefly and ask one related beginner-friendly question in Japanese.':'Recorded. Now say the situation line and the complete Japanese phrase aloud once, slowly and clearly, invite the learner to try it, then stop and wait silently. Do not evaluate, continue, or introduce another phrase.';
+        const toolResult=call.name==='evaluate_learner_meaning'?'Recorded. If you have already given your spoken feedback in this turn, stay silent and do not repeat it. Otherwise speak directly to the learner: first give warm Japanese praise when understandable, or a gentle Japanese correction when adjustment is needed; then give one short actionable suggestion in English when useful. Do not introduce, say, or prepare the next phrase; the application will ask when it is time.':call.name==='evaluate_conversation_turn'?'Recorded privately. If you have already replied aloud to this learner response, stay completely silent and do not repeat any part of it. Only if you have not replied yet, react briefly and ask one related beginner-friendly question in Japanese.':'Recorded. If you already said this phrase aloud in this turn, stay completely silent now and do not repeat it. Otherwise say the situation line and the complete Japanese phrase aloud once, slowly and clearly, invite the learner to try it, then stop and wait silently. Do not evaluate, continue, or introduce another phrase.';
         this.send({toolResponse:{functionResponses:[{id:call.id,name:call.name,response:{result:toolResult}}]}});
       }
+      if(this.mode==='guided'&&muteGuidedAfterTools)this.guidedMuted=true;
       // A tool call is an intermediate model step. Gemini can include
       // turnComplete in the same server message, but its spoken follow-up is
       // still coming after our tool response. Ending the turn here unlocks the
@@ -238,7 +250,7 @@ export class GeminiGuidedPhraseLive {
       if(content?.turnComplete&&functionCalls.length===0){
         if(this.mode==='conversation'&&!this.conversationOpen)return;
         if(this.mode==='conversation')this.publishConversationReply();
-        this.modelTurnActive=false;this.turnDonePending=true;this.collectingTurnAudio=false;if(isBrowser)this.finishBrowserTurn();else if(this.activePlaybackCount===0&&this.pendingAudio.length===0){this.callbacks.onSpeaking(false);this.drainPracticeRequest();}
+        this.modelTurnActive=false;this.turnDonePending=true;this.collectingTurnAudio=false;if(this.mode==='guided')this.resetGuidedReply();if(isBrowser)this.finishBrowserTurn();else if(this.activePlaybackCount===0&&this.pendingAudio.length===0){this.callbacks.onSpeaking(false);this.drainPracticeRequest();}
       }
       if(message.goAway)this.callbacks.onComplete();
     }catch(error){this.callbacks.onError(error instanceof Error?error.message:'The conversation could not continue. Please try again.');}
@@ -269,3 +281,10 @@ export class GeminiGuidedPhraseLive {
   private scheduleBrowserPcm(pcm:Uint8Array){const context=this.browserNativeContext;if(!context||context.state!=='running'||!pcm.byteLength){this.browserPendingPcm.push(pcm);return;}const frames=Math.floor(pcm.byteLength/2);if(!frames)return;const buffer=context.createBuffer(1,frames,24000);const channel=buffer.getChannelData(0);const view=new DataView(pcm.buffer,pcm.byteOffset,pcm.byteLength);for(let i=0;i<frames;i++)channel[i]=view.getInt16(i*2,true)/32768;const source=context.createBufferSource();source.buffer=buffer;source.connect(context.destination);const start=Math.max(context.currentTime+0.04,this.browserNextPlaybackAt);this.browserNextPlaybackAt=start+buffer.duration;this.browserSources.add(source);source.onended=()=>{this.browserSources.delete(source);if(this.browserSources.size===0&&!this.modelTurnActive){if(this.browserEndTimer)clearTimeout(this.browserEndTimer);this.browserEndTimer=null;this.callbacks.onSpeaking(false);this.drainPracticeRequest();}};source.start(start);this.callbacks.onSpeaking(true);}
 }
 import { firstUnsafeIndex, safeSumiReply } from './sumiReplyGuard';
+
+/** Whether the phrase already appears in what Sumi said this turn (spacing and punctuation ignored). */
+function spokenAlready(said:string,phrase:string){
+  const norm=(t:string)=>t.normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]/gu,'');
+  const p=norm(phrase);
+  return p.length>=2&&norm(said).includes(p);
+}
