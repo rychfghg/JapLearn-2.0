@@ -18,7 +18,8 @@ const ProfileTeacher = () => {
 
     const handleLogout = () => {
         logout();
-        router.push('/Login');
+        if (router.canDismiss()) router.dismissAll();
+        router.replace('/Login');
     }
     
     return (

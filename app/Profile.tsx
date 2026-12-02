@@ -192,7 +192,9 @@ const Profile = () => {
 
   const handleLogout = () => {
     logout();
-    router.push("/Login");
+    // Clear every screen below, so nothing from this account keeps running for the next one.
+    if (router.canDismiss()) router.dismissAll();
+    router.replace("/Login");
   };
 
   // Account deletion runs in two steps: an offer to help first, then a typed
@@ -273,6 +275,7 @@ const Profile = () => {
 
       setDeleteStep("none");
       logout();
+      if (router.canDismiss()) router.dismissAll();
       router.replace("/Login");
     } catch (error) {
       setDeleteError(
